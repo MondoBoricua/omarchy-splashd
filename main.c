@@ -51,6 +51,7 @@ typedef struct {
   bool dismissed;
   bool init_failed;
   bool ready_written;
+  bool last_presented_revealed;
 } App;
 
 static void write_file_atomic(const char *path, const char *content) {
@@ -705,10 +706,15 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  /* Watch /run/omarchy-splash for request, unlocked and message files */
+  /* Watch /run/omarchy-splash for request, unlocked and message files.
+   * Require a working watch before advertising ready so password requests
+   * written afterwards are never missed. */
   app.inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-  if (app.inotify_fd >= 0) {
-    inotify_add_watch(app.inotify_fd, SPLASH_RUN_DIR, IN_MOVED_TO | IN_CLOSE_WRITE | IN_CREATE);
+  if (app.inotify_fd < 0 ||
+      inotify_add_watch(app.inotify_fd, SPLASH_RUN_DIR, IN_MOVED_TO | IN_CLOSE_WRITE | IN_CREATE) < 0) {
+    fprintf(stderr, "omarchy-splashd: failed to watch %s: %s\n", SPLASH_RUN_DIR, strerror(errno));
+    cleanup_app(&app, true);
+    return 1;
   }
 
   /* Watch DRM udev remove events so late KMS unbinding simpledrm wakes us even while idle */
@@ -787,6 +793,9 @@ int main(int argc, char **argv) {
         }
       }
       app.dirty = false;
+      if (presented) {
+        app.last_presented_revealed = (app.ui.phase == PHASE_PASSWORD && app.ui.password_revealed);
+      }
       if (presented && !app.ready_written) {
         char pidbuf[32];
         snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int)getpid());
@@ -854,7 +863,17 @@ int main(int argc, char **argv) {
             if (wpid == app.unlock_pid) {
               app.unlock_pid = 0;
               int code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : 1;
-              if ((code == 0 || app.unlocked_id == app.request_id) && app.request_id == app.submitted_id) {
+              char ans[64];
+              bool helper_started = read_file_small(SPLASH_RUN_DIR "/answering", ans, sizeof(ans)) &&
+                                    atoi(ans) == app.submitted_id;
+              if (code == 127 && !helper_started) {
+                /* execv(SPLASH_ANSWER_BIN) failed before answering; dismiss to
+                 * console so plymouth ask-for-password does not wait forever. */
+                fprintf(stderr, "omarchy-splashd: failed to execute %s\n", SPLASH_ANSWER_BIN);
+                app.dismissed = true;
+                write_file_atomic(SPLASH_RUN_DIR "/dismissed", "1\n");
+                app.running = false;
+              } else if ((code == 0 || app.unlocked_id == app.request_id) && app.request_id == app.submitted_id) {
                 app.dirty = true;
               } else {
                 app.ui.password_failed = (code != 0);
@@ -892,11 +911,13 @@ int main(int argc, char **argv) {
 
   clear_password(&app);
 
-  /* Keep console in graphics mode if omarchy-splash-hold is adopting the display */
+  /* Keep console in graphics mode if omarchy-splash-hold is adopting the display.
+   * Never hand off a framebuffer whose last presented frame revealed the password. */
   bool adopting = (app.run_dirfd >= 0)
     ? (faccessat(app.run_dirfd, "omarchy-splash-hold/adopt", F_OK, 0) == 0)
     : (access(SPLASH_ADOPT_PATH, F_OK) == 0);
-  bool restore_vt = app.dismissed || app.drm.device_lost || app.init_failed || !app.ready_written || !adopting;
+  bool restore_vt = app.dismissed || app.drm.device_lost || app.init_failed ||
+                    !app.ready_written || !adopting || app.last_presented_revealed;
   if (!restore_vt) {
     /* Fast graphical handoff: release active FB via CLOSEFB, drop DRM master,
      * signal omarchy-splash-stop via pre-opened /run dirfd (survives switch_root),

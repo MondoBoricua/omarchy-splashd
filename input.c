@@ -38,6 +38,7 @@ struct InputState {
   uint32_t repeat_keycode;
   uint64_t repeat_next_ms;
   bool alt_f8_held;
+  uint32_t alt_f8_keycode;
 };
 
 static enum libinput_led compute_leds(struct xkb_state *state) {
@@ -227,6 +228,7 @@ static void handle_key_action(InputState *in, uint32_t xkb_kc, bool is_repeat,
   if (sym == XKB_KEY_F8 && alt) {
     if (!is_repeat && field_visible && in->cbs.on_hold_reveal) {
       in->alt_f8_held = true;
+      in->alt_f8_keycode = xkb_kc;
       in->cbs.on_hold_reveal(in->cb_ctx, true);
     }
     return;
@@ -335,6 +337,11 @@ void input_dispatch(InputState *in, bool field_visible, int layout_count) {
           in->keyboards[i] = in->keyboards[--in->keyboard_count];
           break;
         }
+        if (in->keyboard_count == 0 && in->alt_f8_held) {
+          in->alt_f8_held = false;
+          in->alt_f8_keycode = 0;
+          if (in->cbs.on_hold_reveal) in->cbs.on_hold_reveal(in->cb_ctx, false);
+        }
       }
     } else if (type == LIBINPUT_EVENT_KEYBOARD_KEY) {
       struct libinput_event_keyboard *kev = libinput_event_get_keyboard_event(ev);
@@ -358,14 +365,14 @@ void input_dispatch(InputState *in, bool field_visible, int layout_count) {
           in->repeat_next_ms = now_ms() + REPEAT_DELAY_MS;
         }
       } else {
-        xkb_keysym_t sym = xkb_state_key_get_one_sym(in->xkb_state, xkb_kc);
         enum xkb_state_component changed = xkb_state_update_key(in->xkb_state, xkb_kc, XKB_KEY_UP);
         if (changed & XKB_STATE_LEDS) sync_keyboard_leds(in);
         if (in->repeat_active && in->repeat_keycode == xkb_kc) {
           in->repeat_active = false;
         }
-        if (sym == XKB_KEY_F8 && in->alt_f8_held) {
+        if (in->alt_f8_held && xkb_kc == in->alt_f8_keycode) {
           in->alt_f8_held = false;
+          in->alt_f8_keycode = 0;
           if (in->cbs.on_hold_reveal) in->cbs.on_hold_reveal(in->cb_ctx, false);
         }
       }

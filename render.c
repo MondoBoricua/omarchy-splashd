@@ -735,22 +735,26 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
 bool renderer_write_ppm(const char *path, const uint32_t *pixels, int width, int height) {
   FILE *f = fopen(path, "wb");
   if (!f) return false;
-  fprintf(f, "P6\n%d %d\n255\n", width, height);
-  uint8_t *row = malloc((size_t)width * 3);
+  bool ok = fprintf(f, "P6\n%d %d\n255\n", width, height) > 0;
+  uint8_t *row = ok ? malloc((size_t)width * 3) : NULL;
   if (!row) {
     fclose(f);
     return false;
   }
-  for (int y = 0; y < height; y++) {
+  size_t row_bytes = (size_t)width * 3;
+  for (int y = 0; y < height && ok; y++) {
     for (int x = 0; x < width; x++) {
       uint32_t p = pixels[y * width + x];
       row[x * 3 + 0] = (uint8_t)((p >> 16) & 0xff);
       row[x * 3 + 1] = (uint8_t)((p >> 8) & 0xff);
       row[x * 3 + 2] = (uint8_t)(p & 0xff);
     }
-    fwrite(row, 1, (size_t)width * 3, f);
+    if (fwrite(row, 1, row_bytes, f) != row_bytes) {
+      ok = false;
+    }
   }
   free(row);
-  fclose(f);
-  return true;
+  if (ferror(f)) ok = false;
+  if (fclose(f) != 0) ok = false;
+  return ok;
 }

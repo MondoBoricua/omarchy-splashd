@@ -98,6 +98,8 @@ typedef struct DrmOutput {
   uint32_t mode_h;
   int scale;
   bool is_internal;
+  uint32_t tile_group_id;
+  bool tile_whole_panel;
   /* Opaque mode blob stored in drm.c */
   uint8_t mode_storage[128];
   struct {

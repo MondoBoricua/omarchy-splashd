@@ -172,10 +172,106 @@ static bool conn_used_on_card(const DrmState *drm, int card_idx, uint32_t conn_i
   return false;
 }
 
+typedef struct {
+  bool valid;
+  uint32_t group_id;
+  uint32_t num_h;
+  uint32_t num_v;
+  uint32_t loc_h;
+  uint32_t loc_v;
+  uint32_t size_h;
+  uint32_t size_v;
+} TileInfo;
+
+static TileInfo read_tile_info(int fd, uint32_t conn_id) {
+  TileInfo info = { 0 };
+  drmModeObjectProperties *props = drmModeObjectGetProperties(fd, conn_id, DRM_MODE_OBJECT_CONNECTOR);
+  if (!props) return info;
+  for (uint32_t i = 0; i < props->count_props; i++) {
+    drmModePropertyRes *p = drmModeGetProperty(fd, props->props[i]);
+    if (!p) continue;
+    if (strcmp(p->name, "TILE") == 0 && (p->flags & DRM_MODE_PROP_BLOB) && props->prop_values[i]) {
+      drmModePropertyBlobRes *blob = drmModeGetPropertyBlob(fd, (uint32_t)props->prop_values[i]);
+      if (blob && blob->data && blob->length > 0) {
+        char buf[128];
+        size_t n = blob->length < sizeof(buf) - 1 ? blob->length : sizeof(buf) - 1;
+        memcpy(buf, blob->data, n);
+        buf[n] = '\0';
+        unsigned gid = 0, single = 0, nh = 0, nv = 0, lh = 0, lv = 0, sh = 0, sv = 0;
+        if (sscanf(buf, "%u:%u:%u:%u:%u:%u:%u:%u",
+                   &gid, &single, &nh, &nv, &lh, &lv, &sh, &sv) == 8 && gid > 0) {
+          info.valid = true;
+          info.group_id = gid;
+          info.num_h = nh;
+          info.num_v = nv;
+          info.loc_h = lh;
+          info.loc_v = lv;
+          info.size_h = sh;
+          info.size_v = sv;
+        }
+      }
+      if (blob) drmModeFreePropertyBlob(blob);
+      drmModeFreeProperty(p);
+      break;
+    }
+    drmModeFreeProperty(p);
+  }
+  drmModeFreeObjectProperties(props);
+  return info;
+}
+
+typedef struct {
+  drmModeConnector *conn;
+  drmModeModeInfo mode;
+  uint32_t bound_crtc_id;
+  int bound_crtc_idx;
+  uint32_t possible_crtc_mask;
+  int assigned_crtc_idx;
+  TileInfo tile;
+  bool whole_tile_panel;
+  bool redundant_tile;
+} ProbeCandidate;
+
+static bool crtc_augment(int ci, ProbeCandidate *cands, int n_cands, int n_crtcs,
+                         int *crtc_owner, bool *visited) {
+  /* Try already-bound CRTC first to keep active bindings intact when possible. */
+  int order[33];
+  int n_order = 0;
+  if (cands[ci].bound_crtc_idx >= 0 && cands[ci].bound_crtc_idx < n_crtcs &&
+      (cands[ci].possible_crtc_mask & (1u << cands[ci].bound_crtc_idx))) {
+    order[n_order++] = cands[ci].bound_crtc_idx;
+  }
+  for (int k = 0; k < n_crtcs && k < 32; k++) {
+    if (k == cands[ci].bound_crtc_idx) continue;
+    if (cands[ci].possible_crtc_mask & (1u << k)) {
+      order[n_order++] = k;
+    }
+  }
+  for (int oi = 0; oi < n_order; oi++) {
+    int k = order[oi];
+    if (visited[k]) continue;
+    visited[k] = true;
+    if (crtc_owner[k] == -1 ||
+        (crtc_owner[k] >= 0 && crtc_owner[k] < n_cands &&
+         crtc_augment(crtc_owner[k], cands, n_cands, n_crtcs, crtc_owner, visited))) {
+      crtc_owner[k] = ci;
+      cands[ci].assigned_crtc_idx = k;
+      return true;
+    }
+  }
+  return false;
+}
+
 static int probe_card_outputs(DrmState *drm, int card_idx, int fd, drmModeRes *res, int forced_scale) {
   int added = 0;
+  if (res->count_connectors <= 0 || res->count_crtcs <= 0) return 0;
 
-  for (int ci = 0; ci < res->count_connectors && drm->output_count < MAX_OUTPUTS; ci++) {
+  int n_crtcs = res->count_crtcs < 32 ? res->count_crtcs : 32;
+  ProbeCandidate *cands = calloc((size_t)res->count_connectors, sizeof(*cands));
+  if (!cands) return 0;
+  int n_cands = 0;
+
+  for (int ci = 0; ci < res->count_connectors; ci++) {
     if (conn_used_on_card(drm, card_idx, res->connectors[ci])) continue;
     drmModeConnector *conn = drmModeGetConnector(fd, res->connectors[ci]);
     if (!conn) continue;
@@ -184,19 +280,28 @@ static int probe_card_outputs(DrmState *drm, int card_idx, int fd, drmModeRes *r
       continue;
     }
 
-    uint32_t crtc_id = 0;
-    drmModeModeInfo mode = conn->modes[0];
+    ProbeCandidate *cand = &cands[n_cands++];
+    cand->conn = conn;
+    cand->mode = conn->modes[0];
+    cand->bound_crtc_idx = -1;
+    cand->assigned_crtc_idx = -1;
+
     bool have_active_mode = false;
     drmModeModeInfo active_mode;
     memset(&active_mode, 0, sizeof(active_mode));
 
-    /* Reuse the currently bound CRTC when available. */
     if (conn->encoder_id) {
       drmModeEncoder *enc = drmModeGetEncoder(fd, conn->encoder_id);
       if (enc) {
-        if (enc->crtc_id && !crtc_used_on_card(drm, card_idx, enc->crtc_id)) {
-          crtc_id = enc->crtc_id;
-          drmModeCrtc *cur = drmModeGetCrtc(fd, crtc_id);
+        if (enc->crtc_id) {
+          cand->bound_crtc_id = enc->crtc_id;
+          for (int ki = 0; ki < n_crtcs; ki++) {
+            if (res->crtcs[ki] == enc->crtc_id) {
+              cand->bound_crtc_idx = ki;
+              break;
+            }
+          }
+          drmModeCrtc *cur = drmModeGetCrtc(fd, enc->crtc_id);
           if (cur) {
             if (cur->mode_valid && cur->mode.hdisplay > 0 && cur->mode.vdisplay > 0) {
               active_mode = cur->mode;
@@ -209,71 +314,150 @@ static int probe_card_outputs(DrmState *drm, int card_idx, int fd, drmModeRes *r
       }
     }
 
+    for (int ei = 0; ei < conn->count_encoders; ei++) {
+      drmModeEncoder *enc = drmModeGetEncoder(fd, conn->encoders[ei]);
+      if (!enc) continue;
+      cand->possible_crtc_mask |= enc->possible_crtcs;
+      drmModeFreeEncoder(enc);
+    }
+
     /* Match Hyprland/aquamarine's default preferred-mode selection (highest
      * refresh rate among preferred modes, e.g. 120Hz on dual-rate eDP panels)
      * so Hyprland adopts the splash scanout buffer without a full modeset. */
     bool found_preferred = false;
     for (int mi = 0; mi < conn->count_modes; mi++) {
-      const drmModeModeInfo *cand = &conn->modes[mi];
-      if (!(cand->type & DRM_MODE_TYPE_PREFERRED)) continue;
+      const drmModeModeInfo *m = &conn->modes[mi];
+      if (!(m->type & DRM_MODE_TYPE_PREFERRED)) continue;
       if (!found_preferred) {
-        mode = *cand;
+        cand->mode = *m;
         found_preferred = true;
       } else {
-        uint64_t cand_px = (uint64_t)cand->hdisplay * cand->vdisplay;
-        uint64_t cur_px = (uint64_t)mode.hdisplay * mode.vdisplay;
+        uint64_t cand_px = (uint64_t)m->hdisplay * m->vdisplay;
+        uint64_t cur_px = (uint64_t)cand->mode.hdisplay * cand->mode.vdisplay;
         if (cand_px > cur_px ||
-            (cand_px == cur_px && (cand->vrefresh > mode.vrefresh ||
-                                   (cand->vrefresh == mode.vrefresh && cand->clock > mode.clock)))) {
-          mode = *cand;
+            (cand_px == cur_px && (m->vrefresh > cand->mode.vrefresh ||
+                                   (m->vrefresh == cand->mode.vrefresh && m->clock > cand->mode.clock)))) {
+          cand->mode = *m;
         }
       }
     }
     if (!found_preferred && have_active_mode) {
-      mode = active_mode;
+      cand->mode = active_mode;
     }
 
-    if (!crtc_id) {
-      for (int ei = 0; ei < conn->count_encoders && !crtc_id; ei++) {
-        drmModeEncoder *enc = drmModeGetEncoder(fd, conn->encoders[ei]);
-        if (!enc) continue;
-        for (int ki = 0; ki < res->count_crtcs; ki++) {
-          if (!(enc->possible_crtcs & (1u << ki))) continue;
-          if (!crtc_used_on_card(drm, card_idx, res->crtcs[ki])) {
-            crtc_id = res->crtcs[ki];
-            break;
-          }
+    cand->tile = read_tile_info(fd, conn->connector_id);
+    if (cand->tile.valid && (cand->tile.num_h > 1 || cand->tile.num_v > 1) &&
+        (cand->mode.hdisplay > cand->tile.size_h || cand->mode.vdisplay > cand->tile.size_v)) {
+      cand->whole_tile_panel = true;
+    }
+  }
+
+  /* Leave out redundant connectors of a dual-link tiled display when a
+   * connector in the same tile group exposes a whole-panel mode (e.g. DSC
+   * single-stream 5K/6K/8K), and turn off any active CRTC on the skipped
+   * secondary tiles so the panel keeps sync. */
+  for (int i = 0; i < n_cands; i++) {
+    if (!cands[i].tile.valid) continue;
+    uint32_t gid = cands[i].tile.group_id;
+    bool group_has_whole = false;
+    int keep_idx = -1;
+
+    for (int o = 0; o < drm->output_count; o++) {
+      if (drm->outputs[o].card_idx == card_idx &&
+          drm->outputs[o].tile_group_id == gid &&
+          drm->outputs[o].tile_whole_panel) {
+        group_has_whole = true;
+        break;
+      }
+    }
+    if (!group_has_whole) {
+      for (int j = 0; j < n_cands; j++) {
+        if (!cands[j].tile.valid || cands[j].tile.group_id != gid) continue;
+        if (!cands[j].whole_tile_panel) continue;
+        group_has_whole = true;
+        if (keep_idx < 0 ||
+            (cands[j].tile.loc_h == 0 && cands[j].tile.loc_v == 0 &&
+             !(cands[keep_idx].tile.loc_h == 0 && cands[keep_idx].tile.loc_v == 0))) {
+          keep_idx = j;
         }
-        drmModeFreeEncoder(enc);
       }
     }
 
-    if (!crtc_id) {
-      drmModeFreeConnector(conn);
+    if (group_has_whole && i != keep_idx) {
+      cands[i].redundant_tile = true;
+      if (cands[i].bound_crtc_id && !crtc_used_on_card(drm, card_idx, cands[i].bound_crtc_id)) {
+        drmModeSetCrtc(fd, cands[i].bound_crtc_id, 0, 0, 0, NULL, 0, NULL);
+      }
+    }
+  }
+
+  /* Assign CRTCs across all non-redundant connectors using maximum bipartite
+   * matching (already-bound first, then fewest possible CRTCs) so a flexible
+   * connector never starves a constrained connector. */
+  int crtc_owner[32];
+  for (int k = 0; k < n_crtcs; k++) {
+    crtc_owner[k] = crtc_used_on_card(drm, card_idx, res->crtcs[k]) ? -2 : -1;
+  }
+
+  int *order = malloc((size_t)n_cands * sizeof(*order));
+  int n_active = 0;
+  if (order) {
+    for (int i = 0; i < n_cands; i++) {
+      if (!cands[i].redundant_tile) order[n_active++] = i;
+    }
+    for (int a = 0; a < n_active; a++) {
+      for (int b = a + 1; b < n_active; b++) {
+        ProbeCandidate *ca = &cands[order[a]];
+        ProbeCandidate *cb = &cands[order[b]];
+        bool a_bound = (ca->bound_crtc_idx >= 0 && crtc_owner[ca->bound_crtc_idx] == -1);
+        bool b_bound = (cb->bound_crtc_idx >= 0 && crtc_owner[cb->bound_crtc_idx] == -1);
+        int a_pop = __builtin_popcount(ca->possible_crtc_mask);
+        int b_pop = __builtin_popcount(cb->possible_crtc_mask);
+        if ((!a_bound && b_bound) || (a_bound == b_bound && b_pop < a_pop)) {
+          int tmp = order[a];
+          order[a] = order[b];
+          order[b] = tmp;
+        }
+      }
+    }
+    for (int oi = 0; oi < n_active; oi++) {
+      bool visited[32] = { false };
+      crtc_augment(order[oi], cands, n_cands, n_crtcs, crtc_owner, visited);
+    }
+    free(order);
+  }
+
+  for (int i = 0; i < n_cands; i++) {
+    ProbeCandidate *cand = &cands[i];
+    if (cand->redundant_tile || cand->assigned_crtc_idx < 0 || drm->output_count >= MAX_OUTPUTS) {
+      drmModeFreeConnector(cand->conn);
       continue;
     }
 
+    uint32_t crtc_id = res->crtcs[cand->assigned_crtc_idx];
     DrmOutput *out = &drm->outputs[drm->output_count];
     memset(out, 0, sizeof(*out));
     out->card_idx = card_idx;
     out->fd = fd;
-    out->conn_id = conn->connector_id;
+    out->conn_id = cand->conn->connector_id;
     out->crtc_id = crtc_id;
-    out->mode_w = mode.hdisplay;
-    out->mode_h = mode.vdisplay;
-    out->scale = pick_scale(conn, &mode, forced_scale);
-    out->is_internal = (conn->connector_type == DRM_MODE_CONNECTOR_eDP ||
-                        conn->connector_type == DRM_MODE_CONNECTOR_DSI ||
-                        conn->connector_type == DRM_MODE_CONNECTOR_LVDS);
-    memcpy(out->mode_storage, &mode, sizeof(mode));
+    out->mode_w = cand->mode.hdisplay;
+    out->mode_h = cand->mode.vdisplay;
+    out->scale = pick_scale(cand->conn, &cand->mode, forced_scale);
+    out->is_internal = (cand->conn->connector_type == DRM_MODE_CONNECTOR_eDP ||
+                        cand->conn->connector_type == DRM_MODE_CONNECTOR_DSI ||
+                        cand->conn->connector_type == DRM_MODE_CONNECTOR_LVDS);
+    out->tile_group_id = cand->tile.valid ? cand->tile.group_id : 0;
+    out->tile_whole_panel = cand->whole_tile_panel;
+    memcpy(out->mode_storage, &cand->mode, sizeof(cand->mode));
 
-    bool ok0 = alloc_dumb_buf(fd, mode.hdisplay, mode.vdisplay,
+    bool ok0 = alloc_dumb_buf(fd, cand->mode.hdisplay, cand->mode.vdisplay,
                               &out->bufs[0].fb_id, &out->bufs[0].handle,
                               &out->bufs[0].pitch, &out->bufs[0].size, &out->bufs[0].map);
-    bool ok1 = ok0 && alloc_dumb_buf(fd, mode.hdisplay, mode.vdisplay,
+    bool ok1 = ok0 && alloc_dumb_buf(fd, cand->mode.hdisplay, cand->mode.vdisplay,
                                      &out->bufs[1].fb_id, &out->bufs[1].handle,
                                      &out->bufs[1].pitch, &out->bufs[1].size, &out->bufs[1].map);
-    drmModeFreeConnector(conn);
+    drmModeFreeConnector(cand->conn);
 
     if (!ok1) {
       if (ok0) {
@@ -286,6 +470,8 @@ static int probe_card_outputs(DrmState *drm, int card_idx, int fd, drmModeRes *r
     drm->output_count++;
     added++;
   }
+
+  free(cands);
   return added;
 }
 
