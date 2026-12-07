@@ -67,7 +67,7 @@ Color color_from_hex(const char *hex, Color fallback) {
 }
 
 void splash_colors_defaults(SplashColors *c) {
-  c->background = (Color){ 0x00, 0x00, 0x00 };
+  c->background = (Color){ 0x1a, 0x1b, 0x26 };
   c->foreground = (Color){ 0xc0, 0xca, 0xf5 };
   c->accent = (Color){ 0xa8, 0xcd, 0x76 };
   c->error = (Color){ 0xf7, 0x76, 0x8e };
@@ -87,7 +87,8 @@ void splash_colors_load(SplashColors *c, const char *path) {
     *eq = '\0';
     const char *key = line;
     const char *val = eq + 1;
-    if (strcmp(key, "foreground") == 0) c->foreground = color_from_hex(val, c->foreground);
+    if (strcmp(key, "background") == 0) c->background = color_from_hex(val, c->background);
+    else if (strcmp(key, "foreground") == 0) c->foreground = color_from_hex(val, c->foreground);
     else if (strcmp(key, "accent") == 0) c->accent = color_from_hex(val, c->accent);
     else if (strcmp(key, "error") == 0) c->error = color_from_hex(val, c->error);
   }
